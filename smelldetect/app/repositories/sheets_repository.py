@@ -1,7 +1,7 @@
 import csv
 import os
 import json
-
+import pandas as pd
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
 
@@ -16,6 +16,35 @@ class SheetsRepository:
 
     FILE = "sheets_smells.csv"
     SHEET_NAME = "Bad_Smell"
+
+    WAREHOUSE_COLUMNS = [
+            "ctx_id",
+            "timestamp",
+            "project_id",
+            "user_id",
+            "file_path",
+            "smell_type",
+            "is_smell",
+            "hour_of_day",
+            "day_of_week",
+            "is_weekend",
+            "time_since_last_smell",
+            "time_since_last_commit",
+            "time_since_last_analysis",
+            "user_total_commits",
+            "user_smell_rate",
+            "user_recent_activity",
+            "smell_count_24h",
+            "smell_trend",
+            "file_change_frequency",
+            "file_smell_history",
+            "file_last_modified_delta",
+            "project_age_days",
+            "team_size",
+            "commit_velocity",
+            "smell_debt_impact"
+            ]
+
 
     COLUMNS = [
         "id",
@@ -36,6 +65,7 @@ class SheetsRepository:
         "ctx_id",
         "treatment"
     ]
+
 
     def __init__(self):
 
@@ -263,3 +293,206 @@ class SheetsRepository:
             import traceback
             traceback.print_exc()
             return None    
+    
+    def get_bad_smell_records(self, project_id: str = None) -> pd.DataFrame:
+        """
+        Retorna todos os registros da aba 'Bad_Smell' da planilha como DataFrame.
+        Se project_id for informado, filtra apenas esse projeto.
+        """
+        try:
+            # Lê explicitamente a aba 'Bad_Smell'
+            result = self.client.spreadsheets().values().get(
+                spreadsheetId=self.spreadsheet_id,
+                range="Bad_Smell!A1:Q10000"  # range explícito
+            ).execute()
+            values = result.get("values", [])
+
+            if not values or len(values) < 2:
+                return pd.DataFrame(columns=self.COLUMNS)
+
+            # Constrói DataFrame ignorando a primeira linha (header da planilha)
+            df = pd.DataFrame(values[1:], columns=self.COLUMNS)
+
+            # Filtra pelo projeto, se fornecido
+            if project_id:
+                df = df[df['project_id'] == str(project_id)]
+
+            return df
+
+        except Exception as e:
+            print(f"[SHEETS] Error getting smell records: {e}")
+            import traceback
+            traceback.print_exc()
+            return pd.DataFrame(columns=self.COLUMNS)
+
+
+    def get_event_records(self, project_id: str = None) -> pd.DataFrame:
+        """
+        Retorna todos os registros da aba 'Context' da planilha como DataFrame.
+        Se project_id for informado, filtra apenas esse projeto.
+        """
+        try:
+            context_columns = [
+                "ctx_id", "user_id", "org_id", "loc_id",
+                "timestamp", "event_type"
+            ]
+
+            # Lê explicitamente a aba 'Context'
+            result = self.client.spreadsheets().values().get(
+                spreadsheetId=self.spreadsheet_id,
+                range="Context!A1:F10000"  # range explícito
+            ).execute()
+            values = result.get("values", [])
+
+            if not values or len(values) < 2:
+                return pd.DataFrame(columns=context_columns)
+
+            df = pd.DataFrame(values[1:], columns=context_columns)
+
+            # Filtra pelo projeto se houver coluna project_id
+            if project_id and "project_id" in df.columns:
+                df = df[df['project_id'] == str(project_id)]
+
+            return df
+
+        except Exception as e:
+            print(f"[SHEETS] Error getting context records: {e}")
+            import traceback
+            traceback.print_exc()
+            return pd.DataFrame(columns=context_columns)
+        
+    def get_unified_context(self, project_id: str = None) -> pd.DataFrame:
+        df_smell = self.get_bad_smell_records(project_id)
+        df_ctx = self.get_event_records(project_id)
+
+        # join por ctx_id (LEFT JOIN smells -> context)
+        df = df_smell.merge(
+            df_ctx,
+            on="ctx_id",
+            how="left",
+            suffixes=("", "_ctx")
+        )
+
+        df['timestamp'] = pd.to_datetime(df['timestamp_utc'])
+
+        df['is_weekend'] = df['timestamp'].dt.weekday >= 5
+        df['day_of_week'] = df['timestamp'].dt.weekday
+        df['hour'] = df['timestamp'].dt.hour
+
+        # target
+        df['target'] = (df['is_smell'] == 'YES').astype(int)
+
+        return df
+    #DATA WAREHOUSE FUNCTIONS   
+    def append_warehouse_rows(self, rows: list):
+        
+        def normalize(value):
+            
+            import numpy as np
+            import pandas as pd
+
+            if pd.isna(value):
+                return ""
+
+            if isinstance(value, (np.integer,)):
+                return int(value)
+
+            if isinstance(value, (np.floating,)):
+                return float(value)
+
+            if isinstance(value, (np.bool_,)):
+                return bool(value)
+
+            if isinstance(value, (pd.Timestamp,)):
+                return value.isoformat()
+
+            return value
+
+        try:
+            clean_rows = [
+                [normalize(row.get(col)) for col in self.WAREHOUSE_COLUMNS]
+                for row in rows
+            ]
+
+            body = {
+                "values": clean_rows
+            }
+
+            self.client.spreadsheets().values().append(
+                spreadsheetId=self.spreadsheet_id,
+                range="Data_Warehouse!A1",
+                valueInputOption="RAW",
+                body=body
+            ).execute()
+
+            print(f"[SHEETS][DW] inserted {len(clean_rows)} rows")
+
+        except Exception as e:
+            print(f"[SHEETS][DW] error inserting rows: {e}")
+            import traceback
+            traceback.print_exc()
+
+    def clear_warehouse(self):
+        """Remove all data from the Data_Warehouse sheet except the header."""
+        try:
+            # Obtém a última linha com dados
+            sheet_metadata = self.client.spreadsheets().get(spreadsheetId=self.spreadsheet_id).execute()
+            sheets = sheet_metadata.get('sheets', '')
+            for sheet in sheets:
+                if sheet['properties']['title'] == 'Data_Warehouse':
+                    sheet_id = sheet['properties']['sheetId']
+                    result = self.client.spreadsheets().values().get(
+                        spreadsheetId=self.spreadsheet_id,
+                        range='Data_Warehouse!A:A'
+                    ).execute()
+                    values = result.get('values', [])
+                    if len(values) > 1:
+                        requests = [{
+                            "deleteRange": {
+                                "range": {
+                                    "sheetId": sheet_id,
+                                    "startRowIndex": 1,  # mantém linha 0 (cabeçalho)
+                                    "endRowIndex": len(values)
+                                },
+                                "shiftDimension": "ROWS"
+                            }
+                        }]
+                        self.client.spreadsheets().batchUpdate(
+                            spreadsheetId=self.spreadsheet_id,
+                            body={"requests": requests}
+                        ).execute()
+                        print(f"[SHEETS][DW] Cleanup completed: {len(values)-1} rows removed")
+                    else:
+                        print("[SHEETS][DW] No data to clean")
+                    return
+        except Exception as e:
+            print(f"[SHEETS][DW] Error during cleanup: {e}")
+            raise
+
+    def get_warehouse_data(self, project_id=None):
+        """Load all data from the Data_Warehouse sheet as a DataFrame.
+        If project_id is provided, filter by it."""
+        try:
+            result = self.client.spreadsheets().values().get(
+                spreadsheetId=self.spreadsheet_id,
+                range="Data_Warehouse!A:Z"
+            ).execute()
+            values = result.get('values', [])
+            if not values:
+                return pd.DataFrame()
+            headers = values[0]
+            data = values[1:]
+            df = pd.DataFrame(data, columns=headers)
+            numeric_cols = ['target', 'hour_of_day', 'day_of_week', 'time_since_last_smell',
+                            'smell_count_24h', 'file_smell_history', 'smell_debt_impact']
+            for col in numeric_cols:
+                if col in df.columns:
+                    df[col] = pd.to_numeric(df[col], errors='coerce').fillna(0)
+            if 'timestamp' in df.columns:
+                df['timestamp'] = pd.to_datetime(df['timestamp'],format="mixed",errors="coerce",utc=True)
+            if project_id:
+                df = df[df['project_id'] == str(project_id)]
+            return df
+        except Exception as e:
+            print(f"[SHEETS][DW] Error reading data: {e}")
+            return pd.DataFrame()
